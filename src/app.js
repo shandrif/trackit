@@ -1074,7 +1074,7 @@ function remindedMap(){ return S.rem; }
 async function loadReminders(){
   const since = new Date(todayUTC() - 120 * 86400000).toISOString().slice(0, 10), m = {};
   for (let from = 0; ; from += 1000) {
-    const { data, error } = await sb.from("trackit_reminders").select("staff_id,reminded_on").gte("reminded_on", since).range(from, from + 999);
+    const { data, error } = await sb.from("trackit_reminders").select("staff_id,reminded_on").gte("reminded_on", since).order("staff_id").range(from, from + 999); // stable order so pages don't overlap
     if (error) return; // keep what we had
     for (const r of data || []) m[r.staff_id] = r.reminded_on;
     if (!data || data.length < 1000) break;

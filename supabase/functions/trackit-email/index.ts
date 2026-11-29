@@ -18,9 +18,16 @@ async function attachments(service: any): Promise<{ files: { name: string; conte
     if (error) throw new Error(error.message);
     all.push(...(data || [])); if (!data || data.length < 1000) break;
   }
-  const [{ data: mp }, { data: rm }] = await Promise.all([service.from("trackit_store_map").select("*"), service.from("trackit_reminders").select("staff_id,reminded_on")]);
+  // Reminders grow with staff: page past the 1000-row API cap, in a stable order (staff_id is the key).
+  const rm: any[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await service.from("trackit_reminders").select("staff_id,reminded_on").order("staff_id").range(from, from + 999);
+    if (error) break; // as before: a failed read only loses the "Reminded" dates, the email still goes out
+    rm.push(...(data || [])); if (!data || data.length < 1000) break;
+  }
+  const { data: mp } = await service.from("trackit_store_map").select("*");
   const map: Record<string, any> = {}; for (const m of mp || []) map[m.code] = m;
-  const rem: Record<string, string> = {}; for (const r of rm || []) rem[r.staff_id] = r.reminded_on;
+  const rem: Record<string, string> = {}; for (const r of rm) rem[r.staff_id] = r.reminded_on;
   const d = { emps: all.filter((e) => !e.left_at), left: all.filter((e) => e.left_at), map, rem };
   try { const x = await makeAlertsXlsx(ExcelJS, d); files.push({ name: x.name, content: b64(x.buf) }); } catch (e) { notes.push("Excel not attached: " + String((e as any)?.message || e).slice(0, 120)); }
   try { const p = makeAlertsPdf(jsPDF, autoTable, d); files.push({ name: p.name, content: b64(p.buf) }); } catch (e) { notes.push("PDF not attached: " + String((e as any)?.message || e).slice(0, 120)); }
