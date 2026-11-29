@@ -39,10 +39,28 @@ const TABLES: Record<string, string | null> = {
   trackit_settings: "id,email_enabled,recipients,sender_email,sender_name,frequency,weekday,send_hour,last_sent,last_result", // no cron token
 };
 
+// Paging needs a stable order, or rows can be repeated or skipped between pages. Key columns as the app uses them
+// (upsert / .eq / .order); staff_history has no key the app reads, so it is ordered by the columns it does read.
+const ORDER: Record<string, string[]> = {
+  trackit_staff: ["id"],
+  trackit_staff_history: ["changed_at", "staff_id", "field"],
+  trackit_store_map: ["code"],
+  trackit_store_alias: ["store"],
+  trackit_departments: ["name"],
+  trackit_profiles: ["id"],
+  trackit_move_requests: ["id"],
+  trackit_reminders: ["staff_id"],
+  trackit_week_totals: ["id"],
+  trackit_map_meta: ["id"],
+  trackit_settings: ["id"],
+};
+
 async function readAll(service: any, table: string, cols: string | null) {
   const rows: any[] = [];
   for (let from = 0; ; from += 1000) {
-    const { data, error } = await service.from(table).select(cols || "*").range(from, from + 999);
+    let q = service.from(table).select(cols || "*");
+    for (const c of ORDER[table] || []) q = q.order(c, { ascending: true });
+    const { data, error } = await q.range(from, from + 999);
     if (error) throw new Error(`${table}: ${error.message}`);
     rows.push(...(data || []));
     if (!data || data.length < 1000) break;

@@ -24,7 +24,7 @@ async function geminiModels(key: string): Promise<string[]> {
   gemAt = Date.now();
   const fallback = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
   try {
-    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { headers: { "x-goog-api-key": key } });
+    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { headers: { "x-goog-api-key": key }, signal: AbortSignal.timeout(10000) });
     const j = await r.json();
     const ids: string[] = (j.models || [])
       .filter((m: any) => (m.supportedGenerationMethods || []).includes("generateContent"))
@@ -37,9 +37,13 @@ async function geminiModels(key: string): Promise<string[]> {
   } catch { gemModels = fallback; }
   return gemModels;
 }
+// Edge functions are stopped at ~150 s wall clock, which the caller sees as a raw 5xx. Stop trying Gemini
+// well before that and send the normal "busy" answer instead. Measured from the start of the request.
+const BUDGET_MS = 110_000;
+const MIN_TRY_MS = 5_000; // don't start a Gemini call with less time than this left
 const busyUntil = new Map<string, number>(); // models that said "high demand" are skipped for a few minutes
 const noThinkCfg = new Set<string>();         // models that don't accept the "think briefly" setting
-async function askGemini(key: string, model: string, system: string, turns: { role: string; content: string }[]): Promise<{ answer?: string; status: number; body?: string }> {
+async function askGemini(key: string, model: string, system: string, turns: { role: string; content: string }[], deadline: number): Promise<{ answer?: string; status: number; body?: string }> {
   const call = (thinking: boolean) => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: "POST",
     headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
@@ -48,12 +52,12 @@ async function askGemini(key: string, model: string, system: string, turns: { ro
       contents: turns.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
       generationConfig: { temperature: 0.2, maxOutputTokens: 4096, ...(thinking ? { thinkingConfig: /gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: "low" } } : {}) },
     }),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(Math.max(1000, Math.min(15000, deadline - Date.now()))), // 15 s, or less near the deadline
   });
   let r = await call(!noThinkCfg.has(model));
   if (r.status === 400 && !noThinkCfg.has(model)) {
     const b = await r.text();
-    if (/think/i.test(b)) { noThinkCfg.add(model); r = await call(false); }
+    if (/think/i.test(b)) { noThinkCfg.add(model); if (deadline - Date.now() < MIN_TRY_MS) return { status: 0, body: "out of time" }; r = await call(false); }
     else return { status: 400, body: b.slice(0, 300) };
   }
   if (r.status === 503 || r.status === 429) busyUntil.set(model, Date.now() + 5 * 60_000);
@@ -106,6 +110,7 @@ function status(exp: string, today: number) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  const deadline = Date.now() + BUDGET_MS;
   try {
     const gkey = geminiKey();
     if (!gkey) return json({ error: "The AI key hasn't been added yet. Ask the admin to add GEMINI_API_KEY in Supabase." }, 503);
@@ -199,12 +204,20 @@ By region:\n${fmt(byRegion, 30)}\n\nBy city:\n${fmt(byCity, 60)}\n\nBy ROM (regi
     const order = ready.length ? ready : all;
     let quota = false;
     const hung = new Set<string>();
-    for (let round = 0; round < 2; round++) {
-      if (round === 1) await new Promise((r) => setTimeout(r, 2000)); // everything busy: wait a moment, try once more
+    const left = () => deadline - Date.now();
+    tries: for (let round = 0; round < 2; round++) {
+      if (round === 1) {
+        if (left() < 2000 + MIN_TRY_MS) break;
+        await new Promise((r) => setTimeout(r, 2000)); // everything busy: wait a moment, try once more
+      }
       for (const model of order) {
         if (round === 1 && hung.has(model)) continue;
+        if (left() < MIN_TRY_MS) { fails.push("stopped: out of time"); break tries; } // answer "busy" before the platform cuts us off
         let res: { answer?: string; status: number; body?: string };
-        try { res = await askGemini(gkey, model, system, turns); } catch (err) { res = { status: 0, body: String(err) }; busyUntil.set(model, Date.now() + 10 * 60_000); hung.add(model); } // a model that hangs is skipped for 10 minutes
+        try { res = await askGemini(gkey, model, system, turns, deadline); } catch (err) {
+          res = { status: 0, body: String(err) };
+          if (left() > 0) { busyUntil.set(model, Date.now() + 10 * 60_000); hung.add(model); } // a model that hangs is skipped for 10 minutes (not when we cut it short)
+        }
         if (res.answer) return json({ answer: res.answer, ...(isTest ? { model, ms: Date.now() - t0, models: order } : {}) });
         fails.push(`${model}: ${res.status} ${res.body || ""}`.slice(0, 200));
         console.log("gemini fail", model, res.status, res.body);
